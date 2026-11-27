@@ -10,32 +10,13 @@ const CHANNEL_ACCESS_TOKEN = process.env.LINE_CHANNEL_ACCESS_TOKEN || "";
 const MEDIA_TMP_DIR = path.join(os.tmpdir(), "line-media");
 
 /**
- * 之後要修改 Bot 的回覆邏輯，只要改這裡的 buildReply 函式即可！
+ * 目前設定為「純記錄模式」：只記錄 log（文字原文、連結、圖片與影片下載），完全不呼叫 LINE API 回覆。
+ * 之後若要重新開啟自動回覆，修改這裡回傳 LINE message 陣列即可。
  * @param {object} event LINE Webhook Event Object
- * @returns {Array<object>|null} 要回覆的 LINE message 陣列，回傳 null 代表不回覆
+ * @returns {Array<object>|null} 回傳 null 代表不回覆
  */
 function buildReply(event) {
-  if (event.type !== "message") {
-    return null;
-  }
-
-  const msg = event.message;
-  if (msg.type === "text") {
-    const text = (msg.text || "").trim();
-    return [
-      {
-        type: "text",
-        text: `已收到你的訊息：${text}`,
-      },
-    ];
-  }
-
-  return [
-    {
-      type: "text",
-      text: `已收到你傳送的 ${msg.type} 訊息！`,
-    },
-  ];
+  return null;
 }
 
 function verifySignature(rawBody, signature) {
@@ -114,27 +95,6 @@ async function downloadLineMedia(messageId, mediaType, sourceLabel) {
   }
 }
 
-async function replyToLine(replyToken, messages) {
-  if (!CHANNEL_ACCESS_TOKEN || !replyToken || !messages || messages.length === 0) {
-    return;
-  }
-  const res = await fetch("https://api.line.me/v2/bot/message/reply", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${CHANNEL_ACCESS_TOKEN}`,
-    },
-    body: JSON.stringify({
-      replyToken,
-      messages: messages.slice(0, 5),
-    }),
-  });
-  if (!res.ok) {
-    const errText = await res.text();
-    console.error("LINE reply error:", res.status, errText);
-  }
-}
-
 async function handleEvent(event) {
   const sourceLabel = getSourceLabel(event.source);
   const msg = event.message;
@@ -157,20 +117,12 @@ async function handleEvent(event) {
     console.log(`[EVENT] type=${event.type} source=${sourceLabel}`);
   }
 
-  const tasks = [];
-
   if (event.type === "message" && msg && (msg.type === "image" || msg.type === "video")) {
-    tasks.push(downloadLineMedia(msg.id, msg.type, sourceLabel));
+    await downloadLineMedia(msg.id, msg.type, sourceLabel);
   }
 
-  const replyMessages = buildReply(event);
-  if (replyMessages && event.replyToken) {
-    tasks.push(replyToLine(event.replyToken, replyMessages));
-  }
-
-  if (tasks.length > 0) {
-    await Promise.allSettled(tasks);
-  }
+  // 純記錄模式：不呼叫 LINE Reply API
+  void buildReply(event);
 }
 
 const server = http.createServer((req, res) => {
