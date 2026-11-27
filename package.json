@@ -1,0 +1,12 @@
+{
+  "name": "line-bot-webhook",
+  "version": "1.0.0",
+  "description": "LINE Messaging API Webhook Server (Node.js)",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
