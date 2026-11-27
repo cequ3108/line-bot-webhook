@@ -1,9 +1,13 @@
 const http = require("http");
 const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
 
 const PORT = process.env.PORT || 3000;
 const CHANNEL_SECRET = process.env.LINE_CHANNEL_SECRET || "";
 const CHANNEL_ACCESS_TOKEN = process.env.LINE_CHANNEL_ACCESS_TOKEN || "";
+const MEDIA_TMP_DIR = path.join(os.tmpdir(), "line-media");
 
 /**
  * 之後要修改 Bot 的回覆邏輯，只要改這裡的 buildReply 函式即可！
@@ -18,7 +22,6 @@ function buildReply(event) {
   const msg = event.message;
   if (msg.type === "text") {
     const text = (msg.text || "").trim();
-    // 範例回覆邏輯：收到文字就回覆確認
     return [
       {
         type: "text",
@@ -27,7 +30,6 @@ function buildReply(event) {
     ];
   }
 
-  // 非文字訊息（圖片、影片、檔案、貼圖等）
   return [
     {
       type: "text",
@@ -48,6 +50,70 @@ function verifySignature(rawBody, signature) {
   return crypto.timingSafeEqual(sigBuf, expBuf);
 }
 
+function getSourceLabel(source) {
+  if (!source) return "unknown";
+  const id = source.groupId || source.roomId || source.userId || "";
+  return `${source.type || "unknown"}:${id}`;
+}
+
+function extFromContentType(contentType, fallbackType) {
+  const ct = (contentType || "").split(";")[0].trim().toLowerCase();
+  const map = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+  };
+  if (map[ct]) return map[ct];
+  return fallbackType === "video" ? ".mp4" : ".jpg";
+}
+
+function formatSize(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function downloadLineMedia(messageId, mediaType, sourceLabel) {
+  if (!CHANNEL_ACCESS_TOKEN || !messageId) return;
+  try {
+    fs.mkdirSync(MEDIA_TMP_DIR, { recursive: true });
+    const url = `https://api-data.line.me/v2/bot/message/${encodeURIComponent(messageId)}/content`;
+    const res = await fetch(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${CHANNEL_ACCESS_TOKEN}`,
+      },
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      console.error(
+        `[MEDIA] Download failed type=${mediaType} messageId=${messageId} status=${res.status}`,
+        errText
+      );
+      return;
+    }
+
+    const contentType = res.headers.get("content-type") || "application/octet-stream";
+    const arrayBuffer = await res.arrayBuffer();
+    const buffer = Buffer.from(arrayBuffer);
+    const ext = extFromContentType(contentType, mediaType);
+    const fileName = `${Date.now()}_${messageId}${ext}`;
+    const filePath = path.join(MEDIA_TMP_DIR, fileName);
+
+    fs.writeFileSync(filePath, buffer);
+    console.log(
+      `[MEDIA] Saved type=${mediaType} contentType=${contentType} size=${buffer.length} bytes (${formatSize(buffer.length)}) source=${sourceLabel} messageId=${messageId} path=${filePath}`
+    );
+  } catch (err) {
+    console.error(`[MEDIA] Error saving ${mediaType} messageId=${messageId}:`, err);
+  }
+}
+
 async function replyToLine(replyToken, messages) {
   if (!CHANNEL_ACCESS_TOKEN || !replyToken || !messages || messages.length === 0) {
     return;
@@ -66,6 +132,44 @@ async function replyToLine(replyToken, messages) {
   if (!res.ok) {
     const errText = await res.text();
     console.error("LINE reply error:", res.status, errText);
+  }
+}
+
+async function handleEvent(event) {
+  const sourceLabel = getSourceLabel(event.source);
+  const msg = event.message;
+
+  if (event.type === "message" && msg) {
+    if (msg.type === "text") {
+      const text = msg.text || "";
+      console.log(`[MESSAGE][text] source=${sourceLabel} text=${JSON.stringify(text)}`);
+      // 偵測連結時只記錄連結文字，絕不發起請求或開啟連結
+      const urls = text.match(/https?:\/\/[^\s]+/gi);
+      if (urls && urls.length > 0) {
+        console.log(`[URL][logged-only] source=${sourceLabel} urls=${JSON.stringify(urls)}`);
+      }
+    } else if (msg.type === "image" || msg.type === "video") {
+      console.log(`[MESSAGE][${msg.type}] source=${sourceLabel} messageId=${msg.id}`);
+    } else {
+      console.log(`[MESSAGE][${msg.type}] source=${sourceLabel} messageId=${msg.id || ""}`);
+    }
+  } else {
+    console.log(`[EVENT] type=${event.type} source=${sourceLabel}`);
+  }
+
+  const tasks = [];
+
+  if (event.type === "message" && msg && (msg.type === "image" || msg.type === "video")) {
+    tasks.push(downloadLineMedia(msg.id, msg.type, sourceLabel));
+  }
+
+  const replyMessages = buildReply(event);
+  if (replyMessages && event.replyToken) {
+    tasks.push(replyToLine(event.replyToken, replyMessages));
+  }
+
+  if (tasks.length > 0) {
+    await Promise.allSettled(tasks);
   }
 }
 
@@ -97,16 +201,7 @@ const server = http.createServer((req, res) => {
         const body = JSON.parse(rawBody.toString("utf8"));
         const events = Array.isArray(body.events) ? body.events : [];
         for (const event of events) {
-          console.log(
-            "Received event:",
-            event.type,
-            event.source?.type,
-            event.source?.groupId || event.source?.userId || ""
-          );
-          const replyMessages = buildReply(event);
-          if (replyMessages && event.replyToken) {
-            await replyToLine(event.replyToken, replyMessages);
-          }
+          await handleEvent(event);
         }
       } catch (err) {
         console.error("Webhook processing error:", err);
